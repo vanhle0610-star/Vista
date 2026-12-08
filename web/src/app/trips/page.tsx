@@ -206,7 +206,25 @@ function getStoredUser(): StoredUser | null {
   if (typeof window === 'undefined') return null;
   try {
     const raw = localStorage.getItem('vista_user');
-    return raw ? JSON.parse(raw) : null;
+    const parsed: any = raw ? JSON.parse(raw) : {};
+    let id: string | undefined = parsed?.id || parsed?.userId;
+    let email: string | undefined = parsed?.email;
+    const token = localStorage.getItem('vista_token');
+    if (token && token.includes('.')) {
+      try {
+        const b64 = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+        const payload = JSON.parse(atob(b64));
+        if (!id && payload?.sub) id = String(payload.sub);
+        if (!email && payload?.email) email = String(payload.email);
+      } catch {}
+    }
+    if (!id && !email && !parsed?.displayName) return null;
+    return {
+      ...parsed,
+      id,
+      email,
+      displayName: parsed?.displayName || parsed?.name,
+    };
   } catch {
     return null;
   }
@@ -656,13 +674,17 @@ export default function TripsPage() {
   };
 
   const isTripOwnerUser = (t: TripItem) => {
-    if (!currentUser) return false;
+    const activeUser = currentUser || getStoredUser();
+    if (!activeUser) return t.role === 'OWNER';
+    const uid = activeUser.id?.toLowerCase();
+    const uemail = activeUser.email?.toLowerCase();
     return Boolean(
-      (t.ownerId && (t.ownerId === currentUser.id || (currentUser.email && t.ownerId === currentUser.email))) ||
+      t.role === 'OWNER' ||
+      (t.ownerId && ((uid && t.ownerId.toLowerCase() === uid) || (uemail && t.ownerId.toLowerCase() === uemail))) ||
       (t.members?.[0] && (
-        (t.members[0].userId && (t.members[0].userId === currentUser.id || (currentUser.email && t.members[0].userId === currentUser.email))) ||
-        (t.members[0].email && currentUser.email && t.members[0].email.toLowerCase() === currentUser.email.toLowerCase()) ||
-        (currentUser.displayName && t.members[0].name && t.members[0].name.trim().toLowerCase() === currentUser.displayName.trim().toLowerCase())
+        (t.members[0].userId && ((uid && t.members[0].userId.toLowerCase() === uid) || (uemail && t.members[0].userId.toLowerCase() === uemail))) ||
+        (t.members[0].email && uemail && t.members[0].email.toLowerCase() === uemail) ||
+        (activeUser.displayName && t.members[0].name && t.members[0].name.trim().toLowerCase() === activeUser.displayName.trim().toLowerCase())
       ))
     );
   };
@@ -893,6 +915,7 @@ export default function TripsPage() {
   const [isCustomCity, setIsCustomCity] = useState(false);
   const [customCityName, setCustomCityName] = useState('');
   const [newBudget, setNewBudget] = useState('20000000');
+  const [newVisibility, setNewVisibility] = useState<'PRIVATE' | 'PUBLIC'>('PRIVATE');
   const [newStartDate, setNewStartDate] = useState<string>(() => getTodayString());
   const [newEndDate, setNewEndDate] = useState<string>(() => getDefaultEndString());
   const [autoSeedItinerary, setAutoSeedItinerary] = useState(true);
@@ -1021,9 +1044,11 @@ export default function TripsPage() {
       }
       const serverTrips = await apiRequest<any[]>('/trips');
       if (Array.isArray(serverTrips)) {
+        const activeUser = currentUser || getStoredUser();
+        const activeUid = activeUser?.id?.toLowerCase();
         const mapped: TripItem[] = serverTrips.map((st) => {
           const dest = st.destinationSummary || 'Việt Nam';
-          const isOwner = Boolean(currentUser?.id && st.ownerId === currentUser.id);
+          const isOwner = Boolean(activeUid && st.ownerId && String(st.ownerId).toLowerCase() === activeUid);
           const start = st.startDate || '';
           const end = st.endDate || '';
           let durationBadge = '';
@@ -1226,7 +1251,7 @@ export default function TripsPage() {
       return;
     }
 
-    const parsedBudget = Number(newBudget) > 0 ? Number(newBudget) : 20000000;
+    const parsedBudget = Number(newBudget) > 0 ? Number(newBudget) : 0;
     setIsCreatingTrip(true);
 
     try {
@@ -1240,6 +1265,7 @@ export default function TripsPage() {
           destinationSummary: destinationToSave,
           budgetTotal: parsedBudget,
           currency: 'VND',
+          visibility: newVisibility,
         }),
       });
 
@@ -1301,6 +1327,7 @@ export default function TripsPage() {
       setNewDestination('');
       setCustomCityName('');
       setIsCustomCity(false);
+      setNewVisibility('PRIVATE');
       showToast(
         autoSeedItinerary
           ? `🎉 Đã tạo chuyến đi "${newTitle}" kèm lộ trình ảnh mẫu!`
@@ -2290,6 +2317,65 @@ export default function TripsPage() {
                       {Number(bVal) / 1000000} triệu
                     </button>
                   ))}
+                </div>
+              </div>
+
+              {/* Chế độ hiển thị (Riêng tư / Công khai) */}
+              <div className={styles.formGroup}>
+                <label className={styles.formLabel}>
+                  <span>CHẾ ĐỘ HIỂN THỊ</span>
+                  <span className={styles.formLabelHint}>
+                    {newVisibility === 'PUBLIC' ? 'Mọi người có thể xem' : 'Chỉ thành viên được mời'}
+                  </span>
+                </label>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                  <button
+                    type="button"
+                    onClick={() => setNewVisibility('PRIVATE')}
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      alignItems: 'flex-start',
+                      gap: 3,
+                      padding: '10px 12px',
+                      borderRadius: 10,
+                      border: newVisibility === 'PRIVATE' ? '1.5px solid #0284C7' : '1px solid #CBD5E1',
+                      background: newVisibility === 'PRIVATE' ? '#EFF6FF' : '#FFFFFF',
+                      cursor: 'pointer',
+                      textAlign: 'left',
+                    }}
+                  >
+                    <span style={{ fontSize: 13, fontWeight: 700, color: newVisibility === 'PRIVATE' ? '#0369A1' : '#1E293B' }}>
+                      🔒 Riêng tư (Private)
+                    </span>
+                    <span style={{ fontSize: 11.5, color: '#64748B', lineHeight: 1.35 }}>
+                      Chỉ trưởng nhóm &amp; thành viên được mời mới xem được
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setNewVisibility('PUBLIC')}
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      alignItems: 'flex-start',
+                      gap: 3,
+                      padding: '10px 12px',
+                      borderRadius: 10,
+                      border: newVisibility === 'PUBLIC' ? '1.5px solid #059669' : '1px solid #CBD5E1',
+                      background: newVisibility === 'PUBLIC' ? '#ECFDF5' : '#FFFFFF',
+                      cursor: 'pointer',
+                      textAlign: 'left',
+                    }}
+                  >
+                    <span style={{ fontSize: 13, fontWeight: 700, color: newVisibility === 'PUBLIC' ? '#047857' : '#1E293B' }}>
+                      🌐 Công khai (Public)
+                    </span>
+                    <span style={{ fontSize: 11.5, color: '#64748B', lineHeight: 1.35 }}>
+                      Cho phép cộng đồng xem &amp; tham khảo lịch trình
+                    </span>
+                  </button>
                 </div>
               </div>
 

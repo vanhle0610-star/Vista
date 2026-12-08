@@ -89,21 +89,23 @@ export default function TripTreasuryPage({ params }: TreasuryPageProps) {
 
       expList.forEach((exp) => {
         const amt = Number(exp.amount) || 0;
-        // Payer gets credited
-        if (settlementDeltas[exp.paidBy] !== undefined) {
-          settlementDeltas[exp.paidBy] += amt;
-        }
 
-        // Each split member gets debited
+        // Only count unsettled splits toward outstanding debt
         if (exp.splits && exp.splits.length > 0) {
           exp.splits.forEach((s) => {
+            if (String(s.settledStatus || '').toUpperCase() === 'SETTLED') return;
             const share = Number(s.shareAmount) || 0;
+            if (settlementDeltas[exp.paidBy] !== undefined) {
+              settlementDeltas[exp.paidBy] += share;
+            }
             if (settlementDeltas[s.userId] !== undefined) {
               settlementDeltas[s.userId] -= share;
             }
           });
         } else if (memList.length > 0) {
-          // Equal split fallback
+          if (settlementDeltas[exp.paidBy] !== undefined) {
+            settlementDeltas[exp.paidBy] += amt;
+          }
           const perPerson = amt / memList.length;
           memList.forEach((m) => {
             settlementDeltas[m.userId] -= perPerson;

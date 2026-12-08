@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { useParams, useSearchParams, useRouter } from 'next/navigation';
 import { apiRequest } from '@/lib/api';
 import { mergeTripItinerary, MergeItineraryDay } from '@/services/itineraryService';
+import { fetchLiveWeatherAdvice, LiveWeatherAdvice } from '@/services/weatherService';
 import {
   getSampleItineraryForDestination,
   getDestinationHeroImage,
@@ -1257,37 +1258,41 @@ export default function TripDetailPage() {
       }
 
       try {
-        const [serverTrip, serverMembers, serverProposals, serverItineraryDays, serverInvitations, serverFullItinerary] = await Promise.all([
-          apiRequest<any>(`/trips/${tripId}`).catch(() => null),
-          apiRequest<any[]>(`/trips/${tripId}/members`).catch(() => []),
-          apiRequest<any[]>(`/trips/${tripId}/proposals`).catch(() => null),
-          apiRequest<any[]>(`/trips/${tripId}/itinerary/days`).catch(() => []),
-          apiRequest<any[]>(`/trips/${tripId}/invitations`).catch(() => null),
-          apiRequest<any>(`/trips/${tripId}/itinerary`).catch(() => null),
-        ]);
+        let tripFetchError: any = null;
+        const serverTrip = await apiRequest<any>(`/trips/${tripId}`).catch((err) => {
+          tripFetchError = err;
+          return null;
+        });
 
         if (!serverTrip) {
-          // Tự động đồng bộ thành viên vào backend nếu người dùng vừa nhận lời mời
-          try {
-            const syncRes = await apiRequest<any>('/invitations/sync-membership', {
-              method: 'POST',
-              body: JSON.stringify({ tripId }),
-            }).catch(() => null);
+          const errStatus = tripFetchError?.status;
+          const errMsg = String(tripFetchError?.message || '');
+          const isForbidden =
+            errStatus === 403 ||
+            errMsg.includes('403') ||
+            errMsg.toLowerCase().includes('forbidden') ||
+            errMsg.toLowerCase().includes('không có quyền');
 
-            if (syncRes && syncRes.status === 'SUCCESS') {
-              const retryTrip = await apiRequest<any>(`/trips/${tripId}`).catch(() => null);
-              if (retryTrip) {
-                window.location.reload();
-                return;
-              }
-            }
-          } catch {}
+          if (isForbidden) {
+            setAccessDenied(true);
+            setTripNotFound(false);
+            setIsLoadingTrip(false);
+            return;
+          }
 
           setTripNotFound(true);
           setTripErrorMessage('Không tìm thấy chuyến đi này trong cơ sở dữ liệu (404 Not Found) hoặc bạn không có quyền truy cập (403 Forbidden).');
           setIsLoadingTrip(false);
           return;
         }
+
+        const [serverMembers, serverProposals, serverItineraryDays, serverInvitations, serverFullItinerary] = await Promise.all([
+          apiRequest<any[]>(`/trips/${tripId}/members`).catch(() => []),
+          apiRequest<any[]>(`/trips/${tripId}/proposals`).catch(() => null),
+          apiRequest<any[]>(`/trips/${tripId}/itinerary/days`).catch(() => []),
+          apiRequest<any[]>(`/trips/${tripId}/invitations`).catch(() => null),
+          apiRequest<any>(`/trips/${tripId}/itinerary`).catch(() => null),
+        ]);
 
         const dest = serverTrip.destinationSummary || 'Việt Nam';
 
@@ -1565,17 +1570,27 @@ export default function TripDetailPage() {
           }
         }
 
+        let computedDurationBadge = '1 ngày';
+        if (serverTrip.startDate && serverTrip.endDate) {
+          const sTime = new Date(serverTrip.startDate).getTime();
+          const eTime = new Date(serverTrip.endDate).getTime();
+          if (!isNaN(sTime) && !isNaN(eTime)) {
+            const diffDays = Math.max(1, Math.round((eTime - sTime) / (1000 * 60 * 60 * 24)) + 1);
+            computedDurationBadge = diffDays > 1 ? `${diffDays} ngày ${diffDays - 1} đêm` : '1 ngày';
+          }
+        }
+
         setTrip({
           id: String(serverTrip.id),
           title: serverTrip.title || `Chuyến đi ${dest}`,
           destination: dest,
-          durationBadge: '4 ngày 3 đêm',
+          durationBadge: computedDurationBadge,
           startDate: start,
           endDate: end,
           status: mappedStatus,
           role: (isOwner ? 'OWNER' : 'MEMBER') as 'OWNER' | 'MEMBER',
           ownerId: serverTrip.ownerId,
-          budgetTotal: Number(serverTrip.budgetTotal) || 20000000,
+          budgetTotal: Number(serverTrip.budgetTotal) || 0,
           budgetSpent: 0,
           progressPercent: 0,
           members: formattedMembers,
@@ -1584,7 +1599,7 @@ export default function TripDetailPage() {
           itineraryDays: itinerary,
           alertType: undefined,
           alertText: undefined,
-          isPrivate: false,
+          isPrivate: serverTrip.visibility === 'PRIVATE',
         });
 
         setTripNotFound(false);
@@ -2745,35 +2760,67 @@ export default function TripDetailPage() {
     let otherCost = 0;
 
     activeActivities.forEach((a) => {
-      let cost = 100000;
-      if (typeof a.costVnd === 'number' && a.costVnd > 0) {
+      let cost = 0;
+      if (typeof a.costVnd === 'number' && a.costVnd >= 0) {
         cost = a.costVnd;
       } else if (a.costLabel) {
-        const num = parseInt(a.costLabel.replace(/\D/g, ''), 10);
-        if (!isNaN(num) && num > 0) cost = num;
+        const lowerLabel = a.costLabel.toLowerCase();
+        if (!lowerLabel.includes('miễn phí') && !lowerLabel.includes('free')) {
+          const num = parseInt(a.costLabel.replace(/\D/g, ''), 10);
+          if (!isNaN(num) && num > 0) cost = num;
+        }
       }
       estCost += cost;
 
-      const cat = (a.category || '').toLowerCase();
-      if (cat.includes('thăm') || cat.includes('quan') || cat.includes('tích') || cat.includes('vé') || cat.includes('văn hóa') || cat.includes('di tích')) {
+      const extraNote = (a as { note?: string; description?: string }).note || (a as { description?: string }).description || '';
+      const combined = `${a.category || ''} ${a.title || ''} ${extraNote}`.toLowerCase();
+      if (
+        combined.includes('cáp treo') ||
+        combined.includes('thăm') ||
+        combined.includes('tham quan') ||
+        combined.includes('quan') ||
+        combined.includes('bảo tàng') ||
+        combined.includes('di tích') ||
+        combined.includes('tích') ||
+        combined.includes('vé') ||
+        combined.includes('văn hóa')
+      ) {
         sightCost += cost;
-      } else if (cat.includes('thực') || cat.includes('ăn') || cat.includes('uống') || cat.includes('chợ') || cat.includes('ẩm thực')) {
+      } else if (
+        combined.includes('thực') ||
+        combined.includes('ẩm thực') ||
+        combined.includes('ăn') ||
+        combined.includes('uống') ||
+        combined.includes('buffet') ||
+        combined.includes('chợ') ||
+        combined.includes('nhà hàng') ||
+        combined.includes('cà phê') ||
+        combined.includes('cafe')
+      ) {
         foodCost += cost;
-      } else if (cat.includes('chuyển') || cat.includes('xe') || cat.includes('mạo hiểm') || cat.includes('vui chơi')) {
+      } else if (
+        combined.includes('di chuyển') ||
+        combined.includes('chuyển') ||
+        combined.includes('xe') ||
+        combined.includes('taxi') ||
+        combined.includes('sân bay') ||
+        combined.includes('tàu') ||
+        combined.includes('bay')
+      ) {
         transportCost += cost;
       } else {
         otherCost += cost;
       }
     });
 
-    const distanceKm = Math.round((actCount * 3.6 + 1.2) * 10) / 10;
-    const durationHours = Math.round((actCount * 1.5 + 0.5) * 10) / 10;
-    const totalBudget = trip?.budgetTotal || 10000000;
-    const totalCatCost = sightCost + foodCost + transportCost + otherCost || 1;
-    const sightPct = Math.round((sightCost / totalCatCost) * 100);
-    const foodPct = Math.round((foodCost / totalCatCost) * 100);
-    const transportPct = Math.round((transportCost / totalCatCost) * 100);
-    const otherPct = Math.max(0, 100 - sightPct - foodPct - transportPct);
+    const distanceKm = actCount > 0 ? Math.round((actCount * 3.6 + 1.2) * 10) / 10 : 0;
+    const durationHours = actCount > 0 ? Math.round((actCount * 1.5 + 0.5) * 10) / 10 : 0;
+    const totalBudget = Number(trip?.budgetTotal) || 0;
+    const totalCatCost = sightCost + foodCost + transportCost + otherCost;
+    const sightPct = totalCatCost > 0 ? Math.round((sightCost / totalCatCost) * 100) : 0;
+    const foodPct = totalCatCost > 0 ? Math.round((foodCost / totalCatCost) * 100) : 0;
+    const transportPct = totalCatCost > 0 ? Math.round((transportCost / totalCatCost) * 100) : 0;
+    const otherPct = totalCatCost > 0 ? Math.max(0, 100 - sightPct - foodPct - transportPct) : 0;
 
     return {
       actCount,
@@ -2813,6 +2860,50 @@ export default function TripDetailPage() {
     trip.budgetTotal > 0 &&
     totalPlannedItineraryCost > trip.budgetTotal
   );
+
+  const [liveWeather, setLiveWeather] = useState<LiveWeatherAdvice | null>(null);
+  const firstActiveActivity = activeActivities[0];
+  const weatherLocationHint =
+    (firstActiveActivity as { locationName?: string; address?: string; title?: string } | undefined)?.locationName ||
+    (firstActiveActivity as { address?: string } | undefined)?.address ||
+    trip?.destination ||
+    trip?.title ||
+    '';
+  const weatherTargetDate =
+    (activeDayPlan as { date?: string } | undefined)?.date ||
+    (trip?.startDate
+      ? toIsoDateOffset(trip.startDate, Math.max(0, (activeDayPlan?.dayNumber ?? 1) - 1))
+      : '');
+  const weatherLat =
+    typeof (firstActiveActivity as { latitude?: number | null; lat?: number | null } | undefined)?.latitude === 'number'
+      ? (firstActiveActivity as { latitude?: number }).latitude
+      : typeof (firstActiveActivity as { lat?: number | null } | undefined)?.lat === 'number'
+        ? (firstActiveActivity as { lat?: number }).lat
+        : null;
+  const weatherLon =
+    typeof (firstActiveActivity as { longitude?: number | null; lng?: number | null; lon?: number | null } | undefined)?.longitude === 'number'
+      ? (firstActiveActivity as { longitude?: number }).longitude
+      : typeof (firstActiveActivity as { lng?: number | null } | undefined)?.lng === 'number'
+        ? (firstActiveActivity as { lng?: number }).lng
+        : typeof (firstActiveActivity as { lon?: number | null } | undefined)?.lon === 'number'
+          ? (firstActiveActivity as { lon?: number }).lon
+          : null;
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!trip) return;
+    fetchLiveWeatherAdvice({
+      locationText: weatherLocationHint,
+      dateStr: weatherTargetDate,
+      lat: weatherLat,
+      lon: weatherLon,
+    }).then((res) => {
+      if (!cancelled) setLiveWeather(res);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [trip?.id, weatherLocationHint, weatherTargetDate, weatherLat, weatherLon]);
 
   const getSlotConfig = (slot?: string, index: number = 0) => {
     const s = (slot || '').toUpperCase();
@@ -3425,7 +3516,15 @@ export default function TripDetailPage() {
 
                     <div className={styles.paceVerdict}>
                       <CheckCircle2 size={15} style={{ flexShrink: 0 }} />
-                      <span>Nhịp độ cân bằng · Không quá tải</span>
+                      <span>
+                        {activeStats.actCount === 0
+                          ? 'Chưa có điểm dừng nào trong ngày'
+                          : activeStats.actCount <= 2
+                            ? 'Nhịp độ thong thả · Dư dả thời gian'
+                            : activeStats.actCount <= 4
+                              ? 'Nhịp độ cân bằng · Không quá tải'
+                              : 'Lịch trình dày · Lưu ý thời gian di chuyển'}
+                      </span>
                     </div>
                   </div>
 
@@ -3442,9 +3541,15 @@ export default function TripDetailPage() {
                       <div className={styles.goldenHourItem}>
                         <Camera size={16} className={styles.goldenHourIcon} />
                         <div>
-                          <p className={styles.goldenHourTitle}>Khung giờ ảnh đẹp (06:30 - 08:00 & 17:00 - 18:30)</p>
+                          <p className={styles.goldenHourTitle}>
+                            {liveWeather
+                              ? `Khung giờ ảnh đẹp (${liveWeather.morningGoldenHour} & ${liveWeather.eveningGoldenHour})`
+                              : 'Đang tính khung giờ ảnh đẹp...'}
+                          </p>
                           <p className={styles.goldenHourDesc}>
-                            Ánh sáng sớm mai và hoàng hôn mang lại góc chụp lung linh nhất cho các điểm di tích & phố cổ.
+                            {liveWeather
+                              ? liveWeather.goldenHourNote
+                              : 'Đang đồng bộ giờ bình minh và hoàng hôn thực tế tại điểm đến.'}
                           </p>
                         </div>
                       </div>
@@ -3452,9 +3557,15 @@ export default function TripDetailPage() {
                       <div className={styles.goldenHourItem} style={{ background: '#F0FDF4', borderColor: '#DCFCE7' }}>
                         <Sun size={16} style={{ color: '#16A34A', flexShrink: 0, marginTop: 1 }} />
                         <div>
-                          <p className={styles.goldenHourTitle} style={{ color: '#15803D' }}>Thời tiết thuận lợi (24°C - 28°C)</p>
+                          <p className={styles.goldenHourTitle} style={{ color: '#15803D' }}>
+                            {liveWeather
+                              ? `${liveWeather.conditionLabel} (${liveWeather.tempMin}°C - ${liveWeather.tempMax}°C)`
+                              : 'Đang tải dự báo thời tiết...'}
+                          </p>
                           <p className={styles.goldenHourDesc} style={{ color: '#166534' }}>
-                            Trời khô ráo thoáng đãng, gió nhẹ, lý tưởng cho trải nghiệm đi bộ ngoài trời.
+                            {liveWeather
+                              ? liveWeather.advice
+                              : 'Đang kết nối dữ liệu khí tượng Open-Meteo theo ngày khởi hành.'}
                           </p>
                         </div>
                       </div>

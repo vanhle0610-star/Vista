@@ -446,6 +446,48 @@ public class InvitationService {
   // ── Private helpers ────────────────────────────────────────────────────────
 
   /**
+   * Đồng bộ thành viên khi user đã chấp nhận lời mời hợp lệ (chống tự ý tham gia chuyến đi PRIVATE
+   * qua tripId).
+   */
+  public void syncMembership(UUID tripId, UUID userId) {
+    TripEntity trip =
+        tripRepository
+            .findById(tripId)
+            .orElseThrow(
+                () ->
+                    new ResponseStatusException(
+                        HttpStatus.NOT_FOUND, "Trip không tồn tại: " + tripId));
+
+    if (trip.getOwnerId().equals(userId)) {
+      return;
+    }
+
+    var existingMember = tripMemberRepository.findByTripIdAndUserId(tripId, userId);
+    if (existingMember.isPresent() && existingMember.get().getStatus() == TripMemberStatus.ACTIVE) {
+      return;
+    }
+
+    String userEmail = userRepository.findById(userId).map(UserEntity::getEmail).orElse(null);
+
+    boolean hasAcceptedInvitation =
+        userEmail != null
+            && invitationRepository.findByTripIdOrderByCreatedAtDesc(tripId).stream()
+                .anyMatch(
+                    inv ->
+                        inv.getStatus() == InvitationStatus.ACCEPTED
+                            && inv.getInviteeEmail() != null
+                            && inv.getInviteeEmail().equalsIgnoreCase(userEmail));
+
+    if (!hasAcceptedInvitation) {
+      throw new ResponseStatusException(
+          HttpStatus.FORBIDDEN,
+          "Bạn không có quyền tham gia chuyến đi này vì chưa có lời mời hợp lệ.");
+    }
+
+    addTripMember(tripId, userId);
+  }
+
+  /**
    * Thêm user vào trip_members với role MEMBER. Dùng TripMemberRepository trực tiếp (TV2 đã expose
    * qua domain layer). Nếu đã là member (ACTIVE) thì bỏ qua. Nếu bị REMOVED thì kích hoạt lại.
    */

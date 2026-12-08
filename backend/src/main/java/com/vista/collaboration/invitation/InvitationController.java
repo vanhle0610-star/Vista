@@ -123,7 +123,7 @@ public class InvitationController {
     String tripIdStr = body.get("tripId");
     if (tripIdStr != null && !tripIdStr.isBlank()) {
       UUID tripId = UUID.fromString(tripIdStr.trim());
-      invitationService.addTripMember(tripId, userId);
+      invitationService.syncMembership(tripId, userId);
       return ResponseEntity.ok(
           java.util.Map.of(
               "status", "SUCCESS", "tripId", tripId.toString(), "userId", userId.toString()));

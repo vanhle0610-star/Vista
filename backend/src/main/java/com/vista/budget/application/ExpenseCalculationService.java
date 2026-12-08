@@ -86,17 +86,16 @@ public class ExpenseCalculationService {
       if (!"ACTIVE".equalsIgnoreCase(exp.getStatus())) {
         continue;
       }
-      BigDecimal expenseAmount = exp.getAmount().setScale(0, RoundingMode.HALF_UP);
       UUID payerId = exp.getPaidBy();
 
-      // Payer được cộng toàn bộ số tiền đã trả trước
-      balances.compute(
-          payerId, (id, curr) -> curr == null ? expenseAmount : curr.add(expenseAmount));
-
-      // Mỗi người tham gia bị trừ đi phần chi phí của họ
+      // Chỉ tính công nợ trên các khoản chia chưa quyết toán (UNSETTLED)
       for (ExpenseSplitEntity split : exp.getSplits()) {
+        if ("SETTLED".equalsIgnoreCase(split.getSettledStatus())) {
+          continue;
+        }
         UUID participantId = split.getUserId();
         BigDecimal share = split.getShareAmount().setScale(0, RoundingMode.HALF_UP);
+        balances.compute(payerId, (id, curr) -> curr == null ? share : curr.add(share));
         balances.compute(
             participantId, (id, curr) -> curr == null ? share.negate() : curr.subtract(share));
       }

@@ -76,6 +76,7 @@ public class TripService {
     if (request.budgetTotal() != null) trip.setBudgetTotal(request.budgetTotal());
     if (request.currency() != null && !request.currency().isBlank())
       trip.setCurrency(request.currency());
+    if (request.visibility() != null) trip.setVisibility(request.visibility());
 
     TripEntity saved = tripRepository.save(trip);
 

@@ -1,5 +1,6 @@
 package com.vista.trip.api.dto;
 
+import com.vista.trip.domain.TripVisibility;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
@@ -14,4 +15,18 @@ public record CreateTripRequest(
     BigDecimal budgetTotal,
 
     /** Mã tiền tệ ISO 4217, mặc định VND. */
-    String currency) {}
+    String currency,
+
+    /** Chế độ hiển thị chuyến đi (PRIVATE hoặc PUBLIC), mặc định PRIVATE. */
+    TripVisibility visibility) {
+
+  public CreateTripRequest(
+      String title,
+      LocalDate startDate,
+      LocalDate endDate,
+      String destinationSummary,
+      BigDecimal budgetTotal,
+      String currency) {
+    this(title, startDate, endDate, destinationSummary, budgetTotal, currency, null);
+  }
+}
