@@ -14,7 +14,9 @@ import com.vista.trip.domain.TripMemberRole;
 import com.vista.trip.domain.TripMemberStatus;
 import com.vista.trip.domain.TripRepository;
 import java.util.List;
+import java.util.Locale;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
@@ -32,6 +34,12 @@ public class TripService {
   private final AuditLogService auditLogService;
   private final TripSettlementChecker tripSettlementChecker;
   private final DestinationRepository destinationRepository;
+
+  private record CachedCoverEntry(String url, long expiresAtMs) {}
+
+  private static final long COVER_CACHE_TTL_MS = 60_000L;
+  private final ConcurrentHashMap<String, CachedCoverEntry> coverSummaryCache =
+      new ConcurrentHashMap<>();
 
   public TripService(
       TripRepository tripRepository,
@@ -198,39 +206,55 @@ public class TripService {
       }
 
       String trimmed = destinationSummary.trim();
-      var byFullName = destinationRepository.findTopPublishedImageByName(trimmed);
-      if (byFullName.isPresent() && !byFullName.get().isBlank()) {
-        return byFullName.get();
+      String cacheKey = trimmed.toLowerCase(Locale.ROOT);
+      long now = System.currentTimeMillis();
+      CachedCoverEntry cached = coverSummaryCache.get(cacheKey);
+      if (cached != null && cached.expiresAtMs() > now) {
+        return cached.url().isEmpty() ? null : cached.url();
       }
 
-      String[] parts = trimmed.split("[,\\-–|/]+");
-      for (String rawPart : parts) {
-        String part = rawPart.trim();
-        if (part.length() < 2) continue;
-        var byPartName = destinationRepository.findTopPublishedImageByName(part);
-        if (byPartName.isPresent() && !byPartName.get().isBlank()) {
-          return byPartName.get();
-        }
-      }
-
-      String canonicalProvince = ProvinceAliasResolver.resolveProvinceName(trimmed);
-      if (canonicalProvince != null && !canonicalProvince.isBlank()) {
-        var byProvince = destinationRepository.findTopPublishedImageByProvince(canonicalProvince);
-        if (byProvince.isPresent() && !byProvince.get().isBlank()) {
-          return byProvince.get();
-        }
-      }
-
-      for (String rawPart : parts) {
-        String part = rawPart.trim();
-        if (part.length() < 2) continue;
-        var byPartProv = destinationRepository.findTopPublishedImageByProvince(part);
-        if (byPartProv.isPresent() && !byPartProv.get().isBlank()) {
-          return byPartProv.get();
-        }
-      }
+      String resolved = lookupCoverBySummary(trimmed);
+      coverSummaryCache.put(
+          cacheKey,
+          new CachedCoverEntry(resolved != null ? resolved : "", now + COVER_CACHE_TTL_MS));
+      return resolved;
     } catch (Exception ignored) {
       // Non-fatal: fallback gracefully if destination lookup fails
+    }
+    return null;
+  }
+
+  private String lookupCoverBySummary(String trimmed) {
+    var byFullName = destinationRepository.findTopPublishedImageByName(trimmed);
+    if (byFullName.isPresent() && !byFullName.get().isBlank()) {
+      return byFullName.get();
+    }
+
+    String[] parts = trimmed.split("[,\\-–|/]+");
+    for (String rawPart : parts) {
+      String part = rawPart.trim();
+      if (part.length() < 2) continue;
+      var byPartName = destinationRepository.findTopPublishedImageByName(part);
+      if (byPartName.isPresent() && !byPartName.get().isBlank()) {
+        return byPartName.get();
+      }
+    }
+
+    String canonicalProvince = ProvinceAliasResolver.resolveProvinceName(trimmed);
+    if (canonicalProvince != null && !canonicalProvince.isBlank()) {
+      var byProvince = destinationRepository.findTopPublishedImageByProvince(canonicalProvince);
+      if (byProvince.isPresent() && !byProvince.get().isBlank()) {
+        return byProvince.get();
+      }
+    }
+
+    for (String rawPart : parts) {
+      String part = rawPart.trim();
+      if (part.length() < 2) continue;
+      var byPartProv = destinationRepository.findTopPublishedImageByProvince(part);
+      if (byPartProv.isPresent() && !byPartProv.get().isBlank()) {
+        return byPartProv.get();
+      }
     }
     return null;
   }

@@ -51,6 +51,7 @@ import {
   Plane,
 } from 'lucide-react';
 import { SkeletonCardGrid } from '@/components/common/Skeleton';
+import { getCachedTripsRaw, setCachedTripsRaw, clearAllTripsCache } from '@/lib/tripsCache';
 import { getTripItinerary } from '@/services/itineraryService';
 import { fetchLiveWeatherAdvice } from '@/services/weatherService';
 import {
@@ -1068,6 +1069,7 @@ export default function TripsPage() {
         method: 'DELETE',
       });
       showToast(`✓ Đã xóa chuyến đi "${targetTrip.title}" thành công!`);
+      clearAllTripsCache();
       setTripsList((prev) => prev.filter((t) => t.id !== targetTrip.id));
       setTripToDelete(null);
       window.dispatchEvent(new CustomEvent('vista-trips-change'));
@@ -1090,6 +1092,117 @@ export default function TripsPage() {
     }
   };
 
+  const mapServerTripsToItems = (serverTrips: any[], activeUser: StoredUser | null): TripItem[] => {
+    const activeUid = activeUser?.id?.toLowerCase();
+    const memberPalette = ['#2563EB', '#0D9488', '#6366F1', '#D97706'];
+    const computeInitials = (rawName?: string, fallbackCode = 'TV') => {
+      const cleaned = (rawName || '').replace(/\s*\([^)]*\)/g, '').trim();
+      if (!cleaned) return fallbackCode;
+      const parts = cleaned.split(/\s+/);
+      if (parts.length >= 2) {
+        return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+      }
+      return cleaned.slice(0, 2).toUpperCase();
+    };
+
+    return serverTrips.map((st) => {
+      const dest = st.destinationSummary || 'Việt Nam';
+      const isOwner = Boolean(activeUid && st.ownerId && String(st.ownerId).toLowerCase() === activeUid);
+      const start = st.startDate || '';
+      const end = st.endDate || '';
+      let durationBadge = '';
+      if (start && end) {
+        const sDt = parseTripLocalDate(start);
+        const eDt = parseTripLocalDate(end);
+        if (sDt && eDt && eDt.getTime() >= sDt.getTime()) {
+          const diffDays = Math.max(1, Math.round((eDt.getTime() - sDt.getTime()) / (1000 * 60 * 60 * 24)) + 1);
+          const nights = Math.max(0, diffDays - 1);
+          durationBadge = diffDays > 1 ? `${diffDays} ngày ${nights} đêm` : '1 ngày';
+        }
+      }
+
+      const mappedMembers: TripMember[] = Array.isArray(st.members) && st.members.length > 0
+        ? st.members.map((m: { userId?: string; displayName?: string; name?: string; role?: string; email?: string }, mIdx: number) => {
+            const isSelf = Boolean(activeUid && m.userId && String(m.userId).toLowerCase() === activeUid);
+            const resolvedName =
+              m.displayName ||
+              m.name ||
+              (isSelf ? activeUser?.displayName : undefined) ||
+              (m.role === 'OWNER' ? 'Trưởng nhóm' : 'Thành viên');
+            const fallbackLetters = m.role === 'OWNER' ? 'TN' : 'TV';
+            return {
+              name: resolvedName,
+              avatar:
+                m.displayName || m.name || (isSelf && activeUser?.displayName)
+                  ? computeInitials(resolvedName, fallbackLetters)
+                  : fallbackLetters,
+              color: memberPalette[mIdx % memberPalette.length],
+              role: m.role === 'OWNER' ? 'Trưởng nhóm' : 'Thành viên',
+              userId: m.userId,
+              email: m.email,
+            };
+          })
+        : [
+            {
+              name: isOwner ? (activeUser?.displayName || 'Trưởng nhóm') : 'Trưởng nhóm',
+              avatar: computeInitials(isOwner ? activeUser?.displayName : undefined, 'TN'),
+              color: '#2563EB',
+              role: 'Trưởng nhóm',
+              userId: st.ownerId,
+            },
+          ];
+
+      let cachedItinerary: TripItem['itineraryDays'] | undefined = Array.isArray(st.itineraryDays) && st.itineraryDays.length > 0
+        ? st.itineraryDays
+        : undefined;
+      if (!cachedItinerary && typeof window !== 'undefined') {
+        try {
+          const rawCached = localStorage.getItem(`vista_trip_itinerary_${st.id}`);
+          if (rawCached) {
+            const parsed = JSON.parse(rawCached);
+            if (Array.isArray(parsed) && parsed.length > 0) {
+              cachedItinerary = parsed;
+            }
+          }
+        } catch {}
+      }
+
+      const firstItineraryPhoto = Array.isArray(cachedItinerary)
+        ? cachedItinerary
+            .flatMap((d: any) => (Array.isArray(d?.activities) ? d.activities : []))
+            .map((a: any) => a?.photoUrl || a?.image || '')
+            .find((url: string) => typeof url === 'string' && url.trim().length > 0) || ''
+        : '';
+      const realImage = st.coverImageUrl || st.imageUrl || st.image || firstItineraryPhoto || '';
+      const resolvedImage = realImage || (st.destinationSummary ? getDestinationHeroImage(dest) : '');
+
+      return {
+        id: String(st.id),
+        title: st.title || `Chuyến đi ${dest}`,
+        destination: dest,
+        durationBadge,
+        startDate: start ? start.split('-').reverse().join('/') : '',
+        endDate: end ? end.split('-').reverse().join('/') : '',
+        rawStartDate: start,
+        rawEndDate: end,
+        status: st.status === 'COMPLETED' ? 'COMPLETED' : (st.status === 'ONGOING' || st.status === 'ACTIVE') ? 'ONGOING' : st.status === 'CANCELLED' ? 'CANCELLED' : 'PLANNING',
+        role: isOwner ? 'OWNER' : 'MEMBER',
+        ownerId: st.ownerId,
+        budgetTotal: Number(st.budgetTotal) || 0,
+        budgetSpent: 0,
+        progressPercent: 0,
+        members: mappedMembers,
+        image: resolvedImage,
+        treasuryPath: `/trips/${st.id}/treasury`,
+        itineraryDays: cachedItinerary,
+        quickActions: [
+          { label: 'Lịch trình', href: `/trips/${st.id}` },
+          { label: 'Thủ quỹ', href: `/trips/${st.id}/treasury` },
+        ],
+      };
+    });
+  };
+
   // Load trips exclusively from PostgreSQL Database via Spring Boot API
   const fetchTripsFromBackend = async (silent = false) => {
     const fetchGen = ++tripsFetchGenRef.current;
@@ -1106,115 +1219,11 @@ export default function TripsPage() {
       const serverTrips = await apiRequest<any[]>('/trips');
       if (Array.isArray(serverTrips)) {
         const activeUser = currentUser || getStoredUser();
-        const activeUid = activeUser?.id?.toLowerCase();
-        const mapped: TripItem[] = serverTrips.map((st) => {
-          const dest = st.destinationSummary || 'Việt Nam';
-          const isOwner = Boolean(activeUid && st.ownerId && String(st.ownerId).toLowerCase() === activeUid);
-          const start = st.startDate || '';
-          const end = st.endDate || '';
-          let durationBadge = '';
-          if (start && end) {
-            const sDt = parseTripLocalDate(start);
-            const eDt = parseTripLocalDate(end);
-            if (sDt && eDt && eDt.getTime() >= sDt.getTime()) {
-              const diffDays = Math.max(1, Math.round((eDt.getTime() - sDt.getTime()) / (1000 * 60 * 60 * 24)) + 1);
-              const nights = Math.max(0, diffDays - 1);
-              durationBadge = diffDays > 1 ? `${diffDays} ngày ${nights} đêm` : '1 ngày';
-            }
-          }
-
-          const memberPalette = ['#2563EB', '#0D9488', '#6366F1', '#D97706'];
-          const computeInitials = (rawName?: string, fallbackCode = 'TV') => {
-            const cleaned = (rawName || '').replace(/\s*\([^)]*\)/g, '').trim();
-            if (!cleaned) return fallbackCode;
-            const parts = cleaned.split(/\s+/);
-            if (parts.length >= 2) {
-              return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
-            }
-            return cleaned.slice(0, 2).toUpperCase();
-          };
-          const mappedMembers: TripMember[] = Array.isArray(st.members) && st.members.length > 0
-            ? st.members.map((m: { userId?: string; displayName?: string; name?: string; role?: string; email?: string }, mIdx: number) => {
-                const isSelf = Boolean(activeUid && m.userId && String(m.userId).toLowerCase() === activeUid);
-                const resolvedName =
-                  m.displayName ||
-                  m.name ||
-                  (isSelf ? activeUser?.displayName : undefined) ||
-                  (m.role === 'OWNER' ? 'Trưởng nhóm' : 'Thành viên');
-                const fallbackLetters = m.role === 'OWNER' ? 'TN' : 'TV';
-                return {
-                  name: resolvedName,
-                  avatar:
-                    m.displayName || m.name || (isSelf && activeUser?.displayName)
-                      ? computeInitials(resolvedName, fallbackLetters)
-                      : fallbackLetters,
-                  color: memberPalette[mIdx % memberPalette.length],
-                  role: m.role === 'OWNER' ? 'Trưởng nhóm' : 'Thành viên',
-                  userId: m.userId,
-                  email: m.email,
-                };
-              })
-            : [
-                {
-                  name: isOwner ? (activeUser?.displayName || 'Trưởng nhóm') : 'Trưởng nhóm',
-                  avatar: computeInitials(isOwner ? activeUser?.displayName : undefined, 'TN'),
-                  color: '#2563EB',
-                  role: 'Trưởng nhóm',
-                  userId: st.ownerId,
-                },
-              ];
-
-          let cachedItinerary: TripItem['itineraryDays'] | undefined = Array.isArray(st.itineraryDays) && st.itineraryDays.length > 0
-            ? st.itineraryDays
-            : undefined;
-          if (!cachedItinerary && typeof window !== 'undefined') {
-            try {
-              const rawCached = localStorage.getItem(`vista_trip_itinerary_${st.id}`);
-              if (rawCached) {
-                const parsed = JSON.parse(rawCached);
-                if (Array.isArray(parsed) && parsed.length > 0) {
-                  cachedItinerary = parsed;
-                }
-              }
-            } catch {}
-          }
-
-          const firstItineraryPhoto = Array.isArray(cachedItinerary)
-            ? cachedItinerary
-                .flatMap((d: any) => (Array.isArray(d?.activities) ? d.activities : []))
-                .map((a: any) => a?.photoUrl || a?.image || '')
-                .find((url: string) => typeof url === 'string' && url.trim().length > 0) || ''
-            : '';
-          const realImage = st.coverImageUrl || st.imageUrl || st.image || firstItineraryPhoto || '';
-          const resolvedImage = realImage || (st.destinationSummary ? getDestinationHeroImage(dest) : '');
-
-          return {
-            id: String(st.id),
-            title: st.title || `Chuyến đi ${dest}`,
-            destination: dest,
-            durationBadge,
-            startDate: start ? start.split('-').reverse().join('/') : '',
-            endDate: end ? end.split('-').reverse().join('/') : '',
-            rawStartDate: start,
-            rawEndDate: end,
-            status: st.status === 'COMPLETED' ? 'COMPLETED' : (st.status === 'ONGOING' || st.status === 'ACTIVE') ? 'ONGOING' : st.status === 'CANCELLED' ? 'CANCELLED' : 'PLANNING',
-            role: isOwner ? 'OWNER' : 'MEMBER',
-            ownerId: st.ownerId,
-            budgetTotal: Number(st.budgetTotal) || 0,
-            budgetSpent: 0,
-            progressPercent: 0,
-            members: mappedMembers,
-            image: resolvedImage,
-            treasuryPath: `/trips/${st.id}/treasury`,
-            itineraryDays: cachedItinerary,
-            quickActions: [
-              { label: 'Lịch trình', href: `/trips/${st.id}` },
-              { label: 'Thủ quỹ', href: `/trips/${st.id}/treasury` },
-            ],
-          };
-        });
+        setCachedTripsRaw(activeUser, serverTrips);
+        const mapped = mapServerTripsToItems(serverTrips, activeUser);
         if (tripsFetchGenRef.current !== fetchGen) return;
         setTripsList(mapped);
+        setIsSyncingTrips(false);
 
         // Hydrate real itinerary timeline nodes in prioritized batches of 5 so top visible cards paint immediately
         const uuidTrips = mapped.filter((t) =>
@@ -1303,7 +1312,15 @@ export default function TripsPage() {
   };
 
   useEffect(() => {
-    void fetchTripsFromBackend(false);
+    const activeUser = getStoredUser();
+    const cachedRaw = getCachedTripsRaw<any>(activeUser);
+    if (cachedRaw) {
+      setTripsList(mapServerTripsToItems(cachedRaw, activeUser));
+      setIsSyncingTrips(false);
+      void fetchTripsFromBackend(true);
+    } else {
+      void fetchTripsFromBackend(false);
+    }
 
     const onTripsChange = () => void fetchTripsFromBackend(true);
     window.addEventListener('vista-trips-change', onTripsChange);
@@ -1367,6 +1384,7 @@ export default function TripsPage() {
   // isUserTrip defined above
   const currentDate = useMemo(() => new Date(currentDateTick), [currentDateTick]);
 
+  const showTabCounts = !(isSyncingTrips && tripsList.length === 0);
   const myTripsList = tripsList.filter(isUserTrip);
   const myCount = myTripsList.length;
   const totalCount = tripsList.length;
@@ -1851,7 +1869,7 @@ export default function TripsPage() {
               className={`${styles.filterTabBtn} ${activeTab === 'all' ? styles.filterTabBtnActive : ''}`}
               onClick={() => setActiveTab('all')}
             >
-              Tất cả ({totalCount})
+              Tất cả{showTabCounts ? ` (${totalCount})` : ''}
             </button>
             <button
               type="button"
@@ -1860,7 +1878,7 @@ export default function TripsPage() {
               className={`${styles.filterTabBtn} ${activeTab === 'mine' ? styles.filterTabBtnActive : ''}`}
               onClick={() => setActiveTab('mine')}
             >
-              Của tôi ({myCount})
+              Của tôi{showTabCounts ? ` (${myCount})` : ''}
             </button>
             <button
               type="button"
@@ -1869,7 +1887,7 @@ export default function TripsPage() {
               className={`${styles.filterTabBtn} ${activeTab === 'planning' ? styles.filterTabBtnActive : ''}`}
               onClick={() => setActiveTab('planning')}
             >
-              Đang lên kế hoạch ({planningCount})
+              Đang lên kế hoạch{showTabCounts ? ` (${planningCount})` : ''}
             </button>
             <button
               type="button"
@@ -1878,7 +1896,7 @@ export default function TripsPage() {
               className={`${styles.filterTabBtn} ${activeTab === 'active' ? styles.filterTabBtnActive : ''}`}
               onClick={() => setActiveTab('active')}
             >
-              Đang diễn ra ({activeCount})
+              Đang diễn ra{showTabCounts ? ` (${activeCount})` : ''}
             </button>
             <button
               type="button"
@@ -1887,7 +1905,7 @@ export default function TripsPage() {
               className={`${styles.filterTabBtn} ${activeTab === 'completed' ? styles.filterTabBtnActive : ''}`}
               onClick={() => setActiveTab('completed')}
             >
-              Đã hoàn thành ({completedCount})
+              Đã hoàn thành{showTabCounts ? ` (${completedCount})` : ''}
             </button>
           </div>
         </div>

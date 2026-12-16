@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { useRouter, usePathname } from 'next/navigation';
 import { ArrowUpRight, Check, Inbox, Plane } from 'lucide-react';
 import { apiRequest } from '@/lib/api';
+import { getCachedTripsRaw, setCachedTripsRaw, clearAllTripsCache } from '@/lib/tripsCache';
 import styles from './Navbar.module.css';
 
 export interface NavbarProps {
@@ -115,6 +116,22 @@ export function Navbar({
 
   useEffect(() => {
     let cancelled = false;
+    const applyTreasuryFromItems = (items: Array<{ id?: string }>) => {
+      const lastTripId = localStorage.getItem('vista_last_trip_id');
+      const ownedIds = new Set(items.map((t) => String(t?.id || '')).filter(Boolean));
+      if (lastTripId && ownedIds.has(lastTripId)) {
+        if (!cancelled) setTreasuryHref(`/trips/${lastTripId}/treasury`);
+        return;
+      }
+      if (items[0]?.id && /^[0-9a-f-]{36}$/i.test(String(items[0].id))) {
+        localStorage.setItem('vista_last_trip_id', String(items[0].id));
+        if (!cancelled) setTreasuryHref(`/trips/${items[0].id}/treasury`);
+        return;
+      }
+      localStorage.removeItem('vista_last_trip_id');
+      if (!cancelled) setTreasuryHref('/trips');
+    };
+
     const resolveTreasuryLink = async () => {
       try {
         const token = localStorage.getItem('vista_token');
@@ -122,8 +139,22 @@ export function Navbar({
           if (!cancelled) setTreasuryHref('/trips');
           return;
         }
-        const lastTripId = localStorage.getItem('vista_last_trip_id');
-        const res = await fetch('/api/v1/trips?page=0&size=20', {
+        let userObj: VistaUser | null = null;
+        try {
+          const rawUser = localStorage.getItem('vista_user');
+          if (rawUser) userObj = JSON.parse(rawUser);
+        } catch {}
+
+        const cached = getCachedTripsRaw<{ id?: string }>(userObj);
+        if (cached && cached.length > 0) {
+          applyTreasuryFromItems(cached);
+          return;
+        }
+        if (typeof window !== 'undefined' && window.location.pathname.startsWith('/trips')) {
+          return;
+        }
+
+        const res = await fetch('/api/v1/trips', {
           headers: { Authorization: `Bearer ${token}` },
         });
         if (res.ok) {
@@ -135,17 +166,9 @@ export function Navbar({
               : Array.isArray(data?.items)
                 ? data.items
                 : [];
-          const ownedIds = new Set(items.map((t) => String(t?.id || '')).filter(Boolean));
-          if (lastTripId && ownedIds.has(lastTripId)) {
-            if (!cancelled) setTreasuryHref(`/trips/${lastTripId}/treasury`);
-            return;
-          }
-          if (items[0]?.id && /^[0-9a-f-]{36}$/i.test(String(items[0].id))) {
-            localStorage.setItem('vista_last_trip_id', String(items[0].id));
-            if (!cancelled) setTreasuryHref(`/trips/${items[0].id}/treasury`);
-            return;
-          }
-          localStorage.removeItem('vista_last_trip_id');
+          setCachedTripsRaw(userObj, items);
+          applyTreasuryFromItems(items);
+          return;
         }
       } catch {}
       if (!cancelled) setTreasuryHref('/trips');
@@ -155,6 +178,7 @@ export function Navbar({
     const onStorageOrAuth = () => { void resolveTreasuryLink(); };
     window.addEventListener('storage', onStorageOrAuth);
     window.addEventListener('vista-auth-change', onStorageOrAuth);
+    window.addEventListener('vista-trips-cache-updated', onStorageOrAuth);
 
     const loadUser = () => {
       try {
@@ -193,6 +217,7 @@ export function Navbar({
       cancelled = true;
       window.removeEventListener('storage', onStorageOrAuth);
       window.removeEventListener('vista-auth-change', onStorageOrAuth);
+      window.removeEventListener('vista-trips-cache-updated', onStorageOrAuth);
       window.removeEventListener('vista-auth-change', loadUser);
       window.removeEventListener('storage', loadUser);
       document.removeEventListener('mousedown', handleClickOutside);
@@ -488,6 +513,7 @@ export function Navbar({
       localStorage.removeItem('vista_refresh_token');
       localStorage.removeItem('vista_user');
       localStorage.removeItem('vista_last_trip_id');
+      clearAllTripsCache();
       document.cookie = 'vista_token=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax';
       window.dispatchEvent(new Event('vista-auth-change'));
       setCurrentUser(null);
